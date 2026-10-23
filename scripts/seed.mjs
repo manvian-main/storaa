@@ -16,9 +16,19 @@ const Product = mongoose.model(
   "Product",
   new mongoose.Schema({}, { strict: false, timestamps: true })
 );
+const Order = mongoose.model(
+  "Order",
+  new mongoose.Schema({}, { strict: false, timestamps: true })
+);
+const Payout = mongoose.model(
+  "Payout",
+  new mongoose.Schema({}, { strict: false, timestamps: true })
+);
 
 await Store.deleteMany({});
 await Product.deleteMany({});
+await Order.deleteMany({});
+await Payout.deleteMany({});
 
 const demoStores = [
   { name: "FreshMart Grocery", category: "Groceries", emoji: "🛒", color: "#e8f5e9", rating: 4.8, distanceKm: 0.8, isOpen: true, hoursLabel: "Open -  Closes at 10 PM", owner: "Rohan Mehta", address: "Gandhi chowk, ABC Road, Chennai, Tamilnadu - 434001", shortAddress: "ABC Road, Chennai - 434001", phone: "9478567893", email: "Rohan@gmail.com", website: "https://freshmart.example.com", featured: true, reviewCount: 32 },
@@ -32,7 +42,15 @@ const demoStores = [
 ];
 
 const stores = await Store.insertMany(
-  demoStores.map((s) => ({ ...s, status: "approved" }))
+  demoStores.map((s, i) => ({
+    ...s,
+    status: "approved",
+    ownerContact: s.phone,
+    bankName: "ABC Bank",
+    accountHolderName: s.owner,
+    bankAccountNumber: `50100${(1000000 + i).toString().slice(-7)}`,
+    bankIfsc: `ABCB000${1000 + i}`,
+  }))
 );
 
 const byName = Object.fromEntries(stores.map((s) => [s.name, s._id]));
@@ -78,7 +96,107 @@ await Product.insertMany([
   { storeId: byName["Ghar Sansar"], name: "Premium Wooden Cutting Board", category: "Home Essentials", emoji: "🪵", price: 599, unit: "6 pcs", rating: 4.6, reviewCount: 12 },
 ]);
 
+// ---------- Orders & Payouts ----------
+
+const CUSTOMERS = [
+  { name: "Aman Gupta", contact: "9812340001", email: "aman.gupta@gmail.com" },
+  { name: "Priya Sharma", contact: "9812340002", email: "priya.sharma@gmail.com" },
+  { name: "Rohan Mehta", contact: "9812340003", email: "rohan.mehta@gmail.com" },
+  { name: "Amit Verma", contact: "9812340004", email: "amit.verma@gmail.com" },
+  { name: "Sneha Reddy", contact: "9812340005", email: "sneha.reddy@gmail.com" },
+];
+const PAYOUT_PLAN = [
+  { store: "FreshMart Grocery", status: "pending", orders: [{ amount: 300, items: 10 }, { amount: 645, items: 5 }, { amount: 300, items: 4 }, { amount: 300, items: 17 }] },
+  { store: "StyleWear", status: "pending", orders: [{ amount: 2600, items: 2 }, { amount: 3100, items: 1 }, { amount: 2856, items: 3 }, { amount: 1500, items: 1 }, { amount: 900, items: 2 }] },
+  { store: "ElectroHub", status: "processing", orders: [{ amount: 899, items: 1 }, { amount: 1499, items: 1 }, { amount: 649, items: 2 }, { amount: 1200, items: 1 }, { amount: 899, items: 1 }, { amount: 1200, items: 2 }, { amount: 649, items: 1 }, { amount: 899, items: 1 }, { amount: 1499, items: 1 }, { amount: 563, items: 1 }] },
+  { store: "SnackZone", status: "failed", orders: [{ amount: 300, items: 6 }, { amount: 2500, items: 30 }, { amount: 6156, items: 40 }], failureReason: "The destination bank could not process the transaction at this time. The payout will be automatically retried within 24 hours." },
+  { store: "Green Basket", status: "success", orders: [{ amount: 18500 / 8, items: 2 }, { amount: 18500 / 8, items: 3 }, { amount: 18500 / 8 * 3, items: 4 }, { amount: 18500 / 8 * 3, items: 5 }] },
+  { store: "Ghar Sansar", status: "success", orders: [{ amount: 8956 / 14 * 4, items: 4 }, { amount: 8956 / 14 * 5, items: 6 }, { amount: 8956 / 14 * 5, items: 4 }] },
+];
+
+let orderSeq = 1001;
+let payoutSeq = 1001;
+const now = new Date("2026-05-20T10:15:00.000Z");
+
+for (const plan of PAYOUT_PLAN) {
+  const storeId = byName[plan.store];
+  if (!storeId) continue;
+
+  const grossSales = Math.round(plan.orders.reduce((sum, o) => sum + o.amount, 0));
+  const platformFees = Math.round(grossSales * 0.1);
+  const gstOnFees = Math.round(platformFees * 0.18);
+  const netPayout = grossSales - platformFees - gstOnFees;
+
+  const payoutNumber = `PAY-${payoutSeq++}`;
+  const isTerminal = plan.status === "success" || plan.status === "failed";
+  const [payout] = await Payout.create([
+    {
+      payoutNumber,
+      storeId,
+      grossSales,
+      platformFees,
+      gstOnFees,
+      netPayout,
+      status: plan.status,
+      initiatedOn: now,
+      completedOn: isTerminal ? new Date(now.getTime() + 57 * 60 * 1000) : null,
+      failureReason: plan.failureReason ?? "",
+    },
+  ]);
+
+  await Order.insertMany(
+    plan.orders.map((o, i) => {
+      const customer = CUSTOMERS[i % CUSTOMERS.length];
+      return {
+        orderNumber: `TRAN-${orderSeq++}`,
+        storeId,
+        customerName: customer.name,
+        customerContact: customer.contact,
+        customerEmail: customer.email,
+        itemCount: o.items,
+        amount: Math.round(o.amount),
+        orderDate: now,
+        status: "success",
+        payoutId: payout._id,
+      };
+    })
+  );
+}
+
+// A few standalone transactions not (yet) part of any payout batch,
+// including a couple of failed payments, so the Transactions page
+// has variety beyond what's rolled into a Payout.
+const STANDALONE_TRANSACTIONS = [
+  { store: "FreshMart Grocery", amount: 8956, items: 19, status: "success" },
+  { store: "Ashok Kirana", amount: 1298, items: 5, status: "success" },
+  { store: "Durga Store", amount: 639, items: 10, status: "success" },
+  { store: "FreshMart Grocery", amount: 800, items: 3, status: "failed" },
+];
+
+await Order.insertMany(
+  STANDALONE_TRANSACTIONS.map((t, i) => {
+    const storeId = byName[t.store];
+    const customer = CUSTOMERS[i % CUSTOMERS.length];
+    return {
+      orderNumber: `TRAN-${orderSeq++}`,
+      storeId,
+      customerName: customer.name,
+      customerContact: customer.contact,
+      customerEmail: customer.email,
+      itemCount: t.items,
+      amount: t.amount,
+      orderDate: now,
+      status: t.status,
+      payoutId: null,
+    };
+  })
+);
+
 const storeCount = await Store.countDocuments();
 const productCount = await Product.countDocuments();
-console.log(`Seeded ${storeCount} stores and ${productCount} products.`);
+const payoutCount = await Payout.countDocuments();
+const orderCount = await Order.countDocuments();
+console.log(
+  `Seeded ${storeCount} stores, ${productCount} products, ${payoutCount} payouts and ${orderCount} orders.`
+);
 await mongoose.disconnect();
